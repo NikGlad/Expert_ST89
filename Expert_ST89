@@ -1,0 +1,1696 @@
+;; ============================================================
+;; проверка ст.89.lsp
+;; Команда: START_ST89
+;;
+;; ВАЖНО:
+;; - Сохранение в CSV (Unicode UTF-16LE через FileSystemObject)
+;; - Файл создаётся рядом с DWG: "проверка ст.89.csv"
+;; - Основная логика поиска номеров/наименований + проверка ч.3 ст.89 сохранена
+;;
+;; ИЗМЕНЕНИЕ ПО СЛОЯМ:
+;; - Обычные помещения (R, синие) штриховки GRASS теперь ищем в слое "экспертиза помещения"
+;; - Коридоры/вестибюли/тамбуры (C/V/T) штриховки GRASS теперь ищем в слое
+;;   "экспертиза коридоры вестибюли тамбуры"
+;; - Для совместимости также ищем в старом слое "экспертиза условные обозначения"
+;; Цвета определяются как раньше по TrueColor/ACI и не меняются.
+;;
+;; АККУРАТНОЕ УЛУЧШЕНИЕ:
+;; - Для DOOR / EXIT сначала применяется лёгкий боковой пробинг (быстрее и точнее),
+;;   затем fallback на прежний лучевой/кольцевой алгоритм.
+;; - Боковые точки вынесены за пределы квадрата 600x600.
+;; - В каждой точке пробинга берётся одна лучшая зона (с минимальной площадью bbox).
+;; - Добавлена защита от зависания:
+;;   * по маркерам
+;;   * по помещениям при поиске пути
+;; - Поиск пути ограничен только допустимыми префиксами шаблонов ст.89,
+;;   чтобы не раздувать перебор состояний.
+;;
+;; ДОБАВЛЕНО:
+;; - Для всех помещений, которые "не соответствует ст.89",
+;;   строится красная LWPOLYLINE в слое "экспертиза"
+;;   от ближайшей точки границы блока "1" или "2" (в слое "экспертиза")
+;;   к точке вставки номера помещения.
+;; - Новый слой НЕ создаётся, используется уже существующий слой "экспертиза".
+;; - Цвет полилинии = красный (ACI 1), тип линии = BYLAYER, вес = BYLAYER.
+;; - Построение выполнено через ActiveX (надёжнее, чем entmakex для части сред).
+;; ============================================================
+
+(vl-load-com)
+
+;; ---------- настройки слоёв / паттерна ----------
+(setq *fz_rooms_layer*            "экспертиза номера помещений")                 ;; ТЕКСТ номеров помещений
+(setq *fz_hatch_layer_rooms*      "экспертиза помещения")                        ;; R (помещения) - штриховки GRASS
+(setq *fz_hatch_layer_passages*   "экспертиза коридоры вестибюли тамбуры")       ;; C/V/T - штриховки GRASS
+(setq *fz_hatch_layer_legacy*     "экспертиза условные обозначения")             ;; старый слой (на всякий случай)
+(setq *fz_hatch_pattern*          "GRASS")
+(setq *fz_markers_layer_doors*    "экспертиза выходы")                           ;; DOOR (оранжевые)
+(setq *fz_markers_layer_exits*    "экспертиза выходы наружу")                    ;; EXIT / NO_EXIT (жёлтые / красные)
+
+;; ---------- слой / блок-источник для лучей ----------
+(setq *fz_ray_layer*              "экспертиза")
+(setq *fz_ray_src_block_1*        "1")
+(setq *fz_ray_src_block_2*        "2")
+(setq *fz_ray_color_aci*          1)                                             ;; красный
+
+;; ---------- имена блоков маркеров ----------
+(setq *fz_block_exit*    "EXIT")
+(setq *fz_block_door*    "DOOR")
+(setq *fz_block_noexit*  "NO_EXIT")
+
+;; ---------- геометрия пробинга ----------
+(setq *fz_pi* 3.141592653589793)
+
+(setq *fz_probe_step*     40.0)
+(setq *fz_probe_start*    20.0)
+(setq *fz_probe_max*      2600.0)
+(setq *fz_probe_dirs*     16)
+(setq *fz_ring_radii*     '(0.0 120.0 220.0 320.0 420.0))
+(setq *fz_ring_dirs*      8)
+
+;; Лёгкий боковой пробинг: точки должны выходить ЗА пределы квадрата 600x600
+(setq *fz_side_offsets*   '(380.0 520.0 700.0 900.0))
+
+;; ---------- защита от зависания ----------
+(setq *fz_marker_time_limit_ms* 1500)   ;; лимит на один DOOR/EXIT в миллисекундах
+(setq *fz_marker_deadline_ms*   nil)
+(setq *fz_marker_timed_out*     nil)
+
+(setq *fz_room_time_limit_ms*   2000)   ;; лимит на одно помещение в миллисекундах
+(setq *fz_room_max_states*      3000)   ;; лимит состояний на одно помещение
+(setq *fz_room_deadline_ms*     nil)
+(setq *fz_room_timed_out*       nil)
+
+;; ---------- цвета штриховок зон (TrueColor int = 0x00RRGGBB) ----------
+;; Зелёный 0,255,0  -> 0x0000FF00 = 65280
+;; Синий   0,0,255  -> 0x000000FF = 255
+;; Фиолет. 255,0,255-> 0x00FF00FF = 16711935
+;; Голубой 0,255,255-> 0x0000FFFF = 65535
+(setq *fz_rgb_blue*    255)        ;; 0,0,255   помещение (R)
+(setq *fz_rgb_green*   65280)      ;; 0,255,0   коридор (C)
+(setq *fz_rgb_magenta* 16711935)   ;; 255,0,255 вестибюль (V)
+(setq *fz_rgb_cyan*    65535)      ;; 0,255,255 тамбур (T)
+
+;; ============================================================
+;; БАЗОВЫЕ ВСПОМОГАТЕЛЬНЫЕ
+;; ============================================================
+
+(defun fz:consp (x)
+  (and x (listp x) (not (atom x)))
+)
+
+(defun fz:trim (s)
+  (vl-string-trim " \t\r\n" (if s s ""))
+)
+
+(defun fz:replace-all (s find repl / p)
+  (setq s (if s s ""))
+  (while (setq p (vl-string-search find s))
+    (setq s (strcat (substr s 1 p) repl (substr s (+ p (strlen find) 1))))
+  )
+  s
+)
+
+(defun fz:clean-text (s)
+  (setq s (fz:trim s))
+  (setq s (fz:replace-all s "\\P" " "))
+  (setq s (fz:replace-all s "\\p" " "))
+  (setq s (fz:replace-all s "\r" " "))
+  (setq s (fz:replace-all s "\n" " "))
+  (setq s (fz:replace-all s "\t" " "))
+  (setq s (fz:replace-all s "{" ""))
+  (setq s (fz:replace-all s "}" ""))
+  (fz:trim s)
+)
+
+(defun fz:get-save-folder (/ p)
+  (setq p (getvar "DWGPREFIX"))
+  (if (and p (> (strlen p) 0))
+    p
+    (strcat (getvar "USERPROFILE") "\\Documents\\")
+  )
+)
+
+(defun fz:str-eq-ci (a b)
+  (= (strcase (if a a "")) (strcase (if b b "")))
+)
+
+(defun fz:uniq-add (lst x)
+  (if (member x lst) lst (cons x lst))
+)
+
+(defun fz:uniq (lst / out)
+  (setq out '())
+  (foreach x lst
+    (if x (setq out (fz:uniq-add out x)))
+  )
+  (reverse out)
+)
+
+(defun fz:polar-pt (pt ang dist)
+  (list (+ (car pt) (* dist (cos ang)))
+        (+ (cadr pt) (* dist (sin ang)))
+        0.0)
+)
+
+(defun fz:ring-centers (ctr / out r k ang)
+  (setq out '())
+  (foreach r *fz_ring_radii*
+    (if (= r 0.0)
+      (setq out (cons ctr out))
+      (progn
+        (setq k 0)
+        (while (< k *fz_ring_dirs*)
+          (setq ang (* 2.0 *fz_pi* (/ k (float *fz_ring_dirs*))))
+          (setq out (cons (fz:polar-pt ctr ang r) out))
+          (setq k (1+ k))
+        )
+      )
+    )
+  )
+  (reverse out)
+)
+
+(defun fz:time-ms (/ r)
+  (setq r (vl-catch-all-apply 'getvar (list "MILLISECS")))
+  (if (vl-catch-all-error-p r) 0 r)
+)
+
+(defun fz:marker-begin ()
+  (setq *fz_marker_deadline_ms* (+ (fz:time-ms) *fz_marker_time_limit_ms*))
+  (setq *fz_marker_timed_out* nil)
+)
+
+(defun fz:marker-timeout-p (/ now)
+  (if *fz_marker_timed_out*
+    T
+    (progn
+      (setq now (fz:time-ms))
+      (if (and *fz_marker_deadline_ms* (> now *fz_marker_deadline_ms*))
+        (progn
+          (setq *fz_marker_timed_out* T)
+          T
+        )
+        nil
+      )
+    )
+  )
+)
+
+(defun fz:room-begin ()
+  (setq *fz_room_deadline_ms* (+ (fz:time-ms) *fz_room_time_limit_ms*))
+  (setq *fz_room_timed_out* nil)
+)
+
+(defun fz:room-timeout-p (/ now)
+  (if *fz_room_timed_out*
+    T
+    (progn
+      (setq now (fz:time-ms))
+      (if (and *fz_room_deadline_ms* (> now *fz_room_deadline_ms*))
+        (progn
+          (setq *fz_room_timed_out* T)
+          T
+        )
+        nil
+      )
+    )
+  )
+)
+
+(defun fz:pt->str (pt)
+  (if (and pt (listp pt))
+    (strcat "(" (rtos (car pt) 2 2) ", " (rtos (cadr pt) 2 2) ")")
+    "(nil)"
+  )
+)
+
+(defun fz:clamp (v a b)
+  (max a (min b v))
+)
+
+;; ============================================================
+;; CSV helpers
+;; ============================================================
+
+(defun fz:csv-escape (s)
+  (setq s (if s s ""))
+  (setq s (fz:replace-all s "\"" "\"\""))
+  (strcat "\"" s "\"")
+)
+
+(defun fz:temp-csv-path ()
+  (strcat (getvar "TEMPPREFIX") "проверка ст.89.csv")
+)
+
+;; ============================================================
+;; НОМЕРА ПОМЕЩЕНИЙ
+;; ============================================================
+
+(defun fz:get-text-from-entity (ename / ed v1 parts pair s)
+  (setq ed (entget ename))
+  (setq v1 (cdr (assoc 1 ed)))
+  (if (and v1 (> (strlen (fz:trim v1)) 0))
+    (fz:clean-text v1)
+    (progn
+      (setq parts '())
+      (foreach pair ed
+        (if (= (car pair) 3)
+          (setq parts (cons (cdr pair) parts))
+        )
+      )
+      (if parts
+        (progn
+          (setq s (apply 'strcat (reverse parts)))
+          (fz:clean-text s)
+        )
+        nil
+      )
+    )
+  )
+)
+
+(defun fz:get-inspt (ename / ed p)
+  (setq ed (entget ename))
+  (setq p (cdr (assoc 10 ed)))
+  (if p p '(0.0 0.0 0.0))
+)
+
+(defun fz:get-leading-number (s / i ch num)
+  (setq s (fz:trim s))
+  (setq i 1 num "")
+  (while (and (<= i (strlen s))
+              (setq ch (substr s i 1))
+              (wcmatch ch "[0-9]"))
+    (setq num (strcat num ch))
+    (setq i (1+ i))
+  )
+  (if (> (strlen num) 0) (atoi num) 0)
+)
+
+(defun fz:row-less-p (a b / na nb)
+  ;; сортировка по первому столбцу (номер помещения)
+  (setq na (fz:get-leading-number (car a)))
+  (setq nb (fz:get-leading-number (car b)))
+  (if (= na nb)
+    (< (strcase (car a)) (strcase (car b)))
+    (< na nb)
+  )
+)
+
+;; ============================================================
+;; HATCH / ЗОНЫ
+;; graph-item = (id ename bbox area name type hasExit adj)
+;; ============================================================
+
+(defun fz:hatch-color-int (ename / ed c420)
+  (setq ed (entget ename))
+  (setq c420 (cdr (assoc 420 ed)))
+  (if c420 c420 (cdr (assoc 62 ed)))
+)
+
+(defun fz:hatch->name (ename / c)
+  (setq c (fz:hatch-color-int ename))
+  (cond
+    ((= c *fz_rgb_blue*)    "помещение")
+    ((= c *fz_rgb_green*)   "коридор")
+    ((= c *fz_rgb_magenta*) "вестибюль (холл, фойе)")
+    ((= c *fz_rgb_cyan*)    "тамбур")
+    ;; ACI fallback
+    ((= c 5) "помещение")
+    ((= c 3) "коридор")
+    ((= c 6) "вестибюль (холл, фойе)")
+    ((= c 4) "тамбур")
+    (T "не определено")
+  )
+)
+
+(defun fz:name->type (nm)
+  (cond
+    ((= nm "помещение") "R")
+    ((= nm "коридор") "C")
+    ((= nm "вестибюль (холл, фойе)") "V")
+    ((= nm "тамбур") "T")
+    (T "U")
+  )
+)
+
+(defun fz:type->name (tp)
+  (cond
+    ((= tp "R") "помещение")
+    ((= tp "C") "коридор")
+    ((= tp "V") "вестибюль (холл, фойе)")
+    ((= tp "T") "тамбур")
+    ((= tp "E") "наружу/на ЛК")
+    (T "не определено")
+  )
+)
+
+(defun fz:hatch-pattern-ok-p (ename / ed pat)
+  (setq ed (entget ename))
+  (setq pat (cdr (assoc 2 ed)))
+  (and pat (= (strcase pat) (strcase *fz_hatch_pattern*)))
+)
+
+(defun fz:get-bbox (ename / obj min max mn mx)
+  (setq obj (vlax-ename->vla-object ename))
+  (vla-getBoundingBox obj 'min 'max)
+  (setq mn (vlax-safearray->list min))
+  (setq mx (vlax-safearray->list max))
+  (list (car mn) (cadr mn) (car mx) (cadr mx))
+)
+
+(defun fz:pt-in-bbox-p (pt bb)
+  (and (>= (car pt)  (nth 0 bb))
+       (>= (cadr pt) (nth 1 bb))
+       (<= (car pt)  (nth 2 bb))
+       (<= (cadr pt) (nth 3 bb)))
+)
+
+(defun fz:bbox-area (bb)
+  (* (abs (- (nth 2 bb) (nth 0 bb)))
+     (abs (- (nth 3 bb) (nth 1 bb))))
+)
+
+(defun fz:collect-hatches-graph (/ layers out hid layer ss i en bb nm area tp)
+  (setq out '())
+  (setq hid 0)
+
+  ;; Ищем штриховки GRASS в новых слоях + старый слой для совместимости
+  (setq layers (list *fz_hatch_layer_rooms* *fz_hatch_layer_passages* *fz_hatch_layer_legacy*))
+
+  (foreach layer layers
+    (if (and layer (> (strlen layer) 0))
+      (progn
+        (setq ss (ssget "X" (list (cons 0 "HATCH") (cons 8 layer))))
+        (if ss
+          (progn
+            (setq i 0)
+            (while (< i (sslength ss))
+              (setq en (ssname ss i))
+              (if (fz:hatch-pattern-ok-p en)
+                (progn
+                  (setq bb (fz:get-bbox en))
+                  (setq area (fz:bbox-area bb))
+                  (setq nm (fz:hatch->name en))
+                  (setq tp (fz:name->type nm))
+                  (setq out (cons (list hid en bb area nm tp nil '()) out))
+                  (setq hid (1+ hid))
+                )
+              )
+              (setq i (1+ i))
+            )
+          )
+        )
+      )
+    )
+  )
+
+  (reverse out)
+)
+
+(defun fz:hatch-by-point (pt hatchList / best bestArea item bb area)
+  (setq best nil)
+  (setq bestArea nil)
+  (foreach item hatchList
+    (setq bb (nth 2 item))
+    (if (fz:pt-in-bbox-p pt bb)
+      (progn
+        (setq area (nth 3 item))
+        (if (or (null bestArea) (< area bestArea))
+          (progn
+            (setq best item)
+            (setq bestArea area)
+          )
+        )
+      )
+    )
+  )
+  best
+)
+
+(defun fz:hatch-id-by-point-best (pt hatchList / item)
+  (setq item (fz:hatch-by-point pt hatchList))
+  (if item (car item) nil)
+)
+
+(defun fz:hatch-ids-by-point-all (pt hatchList / ids item bb)
+  (setq ids '())
+  (foreach item hatchList
+    (setq bb (nth 2 item))
+    (if (fz:pt-in-bbox-p pt bb)
+      (setq ids (cons (car item) ids))
+    )
+  )
+  (reverse ids)
+)
+
+(defun fz:hatch-get (hatchList hid / it)
+  (setq it nil)
+  (foreach x hatchList
+    (if (= (car x) hid)
+      (setq it x)
+    )
+  )
+  it
+)
+
+(defun fz:adj-add (adj hid)
+  (if (member hid adj) adj (cons hid adj))
+)
+
+(defun fz:hatch-set-exit-one (hatchList hid / out it)
+  (setq out '())
+  (foreach it hatchList
+    (if (= (car it) hid)
+      (setq out (cons (list (nth 0 it) (nth 1 it) (nth 2 it) (nth 3 it) (nth 4 it) (nth 5 it) T (nth 7 it)) out))
+      (setq out (cons it out))
+    )
+  )
+  (reverse out)
+)
+
+(defun fz:hatch-add-edge (hatchList a b / out it adj)
+  (setq out '())
+  (foreach it hatchList
+    (cond
+      ((= (car it) a)
+       (setq adj (fz:adj-add (nth 7 it) b))
+       (setq out (cons (list (nth 0 it) (nth 1 it) (nth 2 it) (nth 3 it) (nth 4 it) (nth 5 it) (nth 6 it) adj) out)))
+      ((= (car it) b)
+       (setq adj (fz:adj-add (nth 7 it) a))
+       (setq out (cons (list (nth 0 it) (nth 1 it) (nth 2 it) (nth 3 it) (nth 4 it) (nth 5 it) (nth 6 it) adj) out)))
+      (T
+       (setq out (cons it out)))
+    )
+  )
+  (reverse out)
+)
+
+;; ============================================================
+;; МАРКЕРЫ (INSERT блоки)
+;; ============================================================
+
+(defun fz:ent-blockname (ename / ed)
+  (setq ed (entget ename))
+  (cdr (assoc 2 ed))
+)
+
+(defun fz:ent-inspt (ename / ed p)
+  (setq ed (entget ename))
+  (setq p (cdr (assoc 10 ed)))
+  p
+)
+
+(defun fz:is-exit-block-p (bname)   (fz:str-eq-ci bname *fz_block_exit*))
+(defun fz:is-door-block-p (bname)   (fz:str-eq-ci bname *fz_block_door*))
+(defun fz:is-noexit-block-p (bname) (fz:str-eq-ci bname *fz_block_noexit*))
+
+;; ============================================================
+;; ЛУЧИ К НЕСООТВЕТСТВУЮЩИМ ПОМЕЩЕНИЯМ
+;; ============================================================
+
+(setq *fz_bad_room_points* nil)
+
+(defun fz:is-ray-source-block-p (bname)
+  (or (fz:str-eq-ci (fz:trim bname) *fz_ray_src_block_1*)
+      (fz:str-eq-ci (fz:trim bname) *fz_ray_src_block_2*))
+)
+
+(defun fz:get-active-space-object (/ acad doc)
+  (setq acad (vlax-get-acad-object))
+  (setq doc (vla-get-ActiveDocument acad))
+  (if (= 1 (getvar "CVPORT"))
+    (vla-get-PaperSpace doc)
+    (vla-get-ModelSpace doc)
+  )
+)
+
+(defun fz:pts->lwpoly-variant (pts / arr idx pt)
+  (setq arr (vlax-make-safearray vlax-vbDouble (cons 0 (1- (* 2 (length pts))))))
+  (setq idx 0)
+  (foreach pt pts
+    (vlax-safearray-put-element arr idx (float (car pt)))
+    (setq idx (1+ idx))
+    (vlax-safearray-put-element arr idx (float (cadr pt)))
+    (setq idx (1+ idx))
+  )
+  (vlax-make-variant arr)
+)
+
+(defun fz:find-ray-source-block (/ ss i en ed nm found)
+  (setq found nil)
+  (setq ss (ssget "X" (list (cons 0 "INSERT") (cons 8 *fz_ray_layer*))))
+  (if ss
+    (progn
+      (setq i 0)
+      (while (and (< i (sslength ss)) (null found))
+        (setq en (ssname ss i))
+        (setq ed (entget en))
+        (setq nm (cdr (assoc 2 ed)))
+        (if (fz:is-ray-source-block-p nm)
+          (setq found en)
+        )
+        (setq i (1+ i))
+      )
+    )
+  )
+  found
+)
+
+(defun fz:closest-point-on-bbox-boundary (pt bb / x y xmin ymin xmax ymax dxl dxr dyb dyt dmin)
+  (setq x    (car pt))
+  (setq y    (cadr pt))
+  (setq xmin (nth 0 bb))
+  (setq ymin (nth 1 bb))
+  (setq xmax (nth 2 bb))
+  (setq ymax (nth 3 bb))
+
+  (if (or (< x xmin) (> x xmax) (< y ymin) (> y ymax))
+    (list
+      (fz:clamp x xmin xmax)
+      (fz:clamp y ymin ymax)
+      0.0
+    )
+    (progn
+      (setq dxl (abs (- x xmin)))
+      (setq dxr (abs (- xmax x)))
+      (setq dyb (abs (- y ymin)))
+      (setq dyt (abs (- ymax y)))
+      (setq dmin (min dxl dxr dyb dyt))
+      (cond
+        ((= dmin dxl) (list xmin y 0.0))
+        ((= dmin dxr) (list xmax y 0.0))
+        ((= dmin dyb) (list x ymin 0.0))
+        (T            (list x ymax 0.0))
+      )
+    )
+  )
+)
+
+(defun fz:draw-ray-polyline (p1 p2 / spaceObj var obj r)
+  (if (and p1 p2)
+    (progn
+      (setq spaceObj (fz:get-active-space-object))
+      (setq var (fz:pts->lwpoly-variant (list p1 p2)))
+      (setq r (vl-catch-all-apply 'vla-AddLightWeightPolyline (list spaceObj var)))
+      (if (vl-catch-all-error-p r)
+        nil
+        (progn
+          (setq obj r)
+          (vla-put-Layer obj *fz_ray_layer*)
+          (vla-put-Color obj *fz_ray_color_aci*)
+          (vla-put-Linetype obj "ByLayer")
+          (vla-put-Lineweight obj -1)
+          (vla-Update obj)
+          obj
+        )
+      )
+    )
+    nil
+  )
+)
+
+(defun fz:draw-bad-room-rays (roomPts / src bb cnt pt p0 srcName srcPt)
+  (setq cnt 0)
+
+  (if (or (null roomPts) (= (length roomPts) 0))
+    (progn
+      (princ "\nПомещений с несоответствием для построения лучей не найдено.")
+      0
+    )
+    (progn
+      (setq src (fz:find-ray-source-block))
+      (if (null src)
+        (progn
+          (princ
+            (strcat
+              "\nПРЕДУПРЕЖДЕНИЕ: в слое \"" *fz_ray_layer*
+              "\" не найден блок с именем \"" *fz_ray_src_block_1*
+              "\" или \"" *fz_ray_src_block_2*
+              "\". Лучи не построены."
+            )
+          )
+          0
+        )
+        (progn
+          (setq srcName (fz:ent-blockname src))
+          (setq srcPt   (fz:ent-inspt src))
+          (setq bb      (fz:get-bbox src))
+
+          (princ
+            (strcat
+              "\nИсточник лучей найден: блок="
+              (if srcName srcName "nil")
+              " точка="
+              (fz:pt->str srcPt)
+            )
+          )
+
+          (foreach pt roomPts
+            (if (and pt (listp pt))
+              (progn
+                (setq p0 (fz:closest-point-on-bbox-boundary pt bb))
+                (if (fz:draw-ray-polyline p0 pt)
+                  (setq cnt (1+ cnt))
+                )
+              )
+            )
+          )
+
+          (princ (strcat "\nПостроено лучей к несоответствующим помещениям: " (itoa cnt)))
+          cnt
+        )
+      )
+    )
+  )
+)
+
+;; ============================================================
+;; ЛУЧЕВОЙ + КОЛЬЦЕВОЙ ПРОБИНГ
+;; ============================================================
+
+(defun fz:probe-ray-best (ctr ang hatchList / d x y pt hid)
+  (setq d *fz_probe_start*)
+  (setq hid nil)
+  (while (and (<= d *fz_probe_max*) (null hid) (not (fz:marker-timeout-p)))
+    (setq x (+ (car ctr) (* d (cos ang))))
+    (setq y (+ (cadr ctr) (* d (sin ang))))
+    (setq pt (list x y 0.0))
+    (setq hid (fz:hatch-id-by-point-best pt hatchList))
+    (setq d (+ d *fz_probe_step*))
+  )
+  hid
+)
+
+(defun fz:collect-ids-from-center (ctr hatchList / k ang ids hit)
+  (setq ids '())
+  (setq k 0)
+  (while (and (< k *fz_probe_dirs*) (not (fz:marker-timeout-p)))
+    (setq ang (* 2.0 *fz_pi* (/ k (float *fz_probe_dirs*))))
+    (setq hit (fz:probe-ray-best ctr ang hatchList))
+    (if hit
+      (setq ids (cons hit ids))
+    )
+    (setq k (1+ k))
+  )
+  (reverse ids)
+)
+
+(defun fz:marker-hit-ids (ctr hatchList / centers c allids part h)
+  (setq allids '())
+  (setq centers (fz:ring-centers ctr))
+  (foreach c centers
+    (if (not (fz:marker-timeout-p))
+      (progn
+        (setq part (fz:collect-ids-from-center c hatchList))
+        (if part
+          (foreach h part
+            (setq allids (cons h allids))
+          )
+        )
+      )
+    )
+  )
+  (reverse allids)
+)
+
+;; ---------- частоты попаданий ----------
+(defun fz:freq-add (freq hid / pair out)
+  (setq out '())
+  (setq pair (assoc hid freq))
+  (if pair
+    (progn
+      (foreach x freq
+        (if (= (car x) hid)
+          (setq out (cons (cons hid (1+ (cdr x))) out))
+          (setq out (cons x out))
+        )
+      )
+      (reverse out)
+    )
+    (cons (cons hid 1) freq)
+  )
+)
+
+(defun fz:freq-build (ids / f x)
+  (setq f '())
+  (foreach x ids
+    (if x (setq f (fz:freq-add f x)))
+  )
+  f
+)
+
+(defun fz:freq-sort-desc (freq)
+  (vl-sort freq '(lambda (a b) (> (cdr a) (cdr b))))
+)
+
+(defun fz:freq-top-ids (freq n / sorted out i)
+  (setq sorted (fz:freq-sort-desc freq))
+  (setq out '())
+  (setq i 0)
+  (while (and (< i n) (< i (length sorted)))
+    (setq out (cons (car (nth i sorted)) out))
+    (setq i (1+ i))
+  )
+  (reverse out)
+)
+
+(defun fz:freq-get (freq hid / p)
+  (setq p (assoc hid freq))
+  (if p (cdr p) 0)
+)
+
+(defun fz:hatch-type-by-id (hatchList hid / it)
+  (setq it (fz:hatch-get hatchList hid))
+  (if it (nth 5 it) "U")
+)
+
+(defun fz:prefer-exit-zone-id (hatchList ids / freq top)
+  ;; Для EXIT больше НЕ смещаем выбор жёстко в C/V/T,
+  ;; чтобы лучше ловить прямой выход R -> E.
+  (setq freq (fz:freq-build ids))
+  (setq top (fz:freq-top-ids freq 1))
+  (if top (car top) nil)
+)
+
+;; ============================================================
+;; ЛЁГКИЙ БОКОВОЙ ПРОБИНГ
+;; ============================================================
+
+(defun fz:collect-side-ids (ctr dx dy hatchList / out d pt hid)
+  (setq out '())
+  (foreach d *fz_side_offsets*
+    (if (not (fz:marker-timeout-p))
+      (progn
+        (setq pt
+          (list
+            (+ (car ctr) (* dx d))
+            (+ (cadr ctr) (* dy d))
+            0.0
+          )
+        )
+        (setq hid (fz:hatch-id-by-point-best pt hatchList))
+        (if hid
+          (setq out (cons hid out))
+        )
+      )
+    )
+  )
+  (reverse out)
+)
+
+(defun fz:best-id-from-freq (freq / top)
+  (setq top (fz:freq-top-ids freq 1))
+  (if top (car top) nil)
+)
+
+(defun fz:choose-door-pair-by-sides (ctr hatchList / leftIds rightIds upIds downIds leftFreq rightFreq upFreq downFreq l r u d scLR scUD)
+  ;; Ищем зоны по разные стороны DOOR: сначала лев/прав, потом верх/низ
+  (setq leftIds   (fz:collect-side-ids ctr -1.0  0.0 hatchList))
+  (setq rightIds  (fz:collect-side-ids ctr  1.0  0.0 hatchList))
+  (setq upIds     (fz:collect-side-ids ctr  0.0  1.0 hatchList))
+  (setq downIds   (fz:collect-side-ids ctr  0.0 -1.0 hatchList))
+
+  (if (fz:marker-timeout-p)
+    nil
+    (progn
+      (setq leftFreq  (fz:freq-build leftIds))
+      (setq rightFreq (fz:freq-build rightIds))
+      (setq upFreq    (fz:freq-build upIds))
+      (setq downFreq  (fz:freq-build downIds))
+
+      (setq l (fz:best-id-from-freq leftFreq))
+      (setq r (fz:best-id-from-freq rightFreq))
+      (setq u (fz:best-id-from-freq upFreq))
+      (setq d (fz:best-id-from-freq downFreq))
+
+      (setq scLR -1)
+      (setq scUD -1)
+
+      (if (and l r (/= l r))
+        (setq scLR (+ (fz:freq-get leftFreq l) (fz:freq-get rightFreq r)))
+      )
+
+      (if (and u d (/= u d))
+        (setq scUD (+ (fz:freq-get upFreq u) (fz:freq-get downFreq d)))
+      )
+
+      (cond
+        ((and (>= scLR 0) (> scLR scUD)) (list l r))
+        ((and (>= scUD 0) (> scUD scLR)) (list u d))
+        ((and (>= scLR 0) (>= scUD 0) (= scLR scUD))
+          (if (>= scLR scUD) (list l r) (list u d)))
+        (T nil)
+      )
+    )
+  )
+)
+
+(defun fz:choose-exit-zone-id-by-sides (ctr hatchList / ids freq top)
+  ;; Для EXIT берём самый устойчивый результат по кресту + диагоналям.
+  ;; Это лучше ловит прямой выход R -> E и угловые выходы.
+  (setq ids
+    (append
+      (fz:collect-side-ids ctr -1.0  0.0 hatchList)
+      (fz:collect-side-ids ctr  1.0  0.0 hatchList)
+      (fz:collect-side-ids ctr  0.0  1.0 hatchList)
+      (fz:collect-side-ids ctr  0.0 -1.0 hatchList)
+      (fz:collect-side-ids ctr  0.70710678  0.70710678 hatchList)
+      (fz:collect-side-ids ctr -0.70710678  0.70710678 hatchList)
+      (fz:collect-side-ids ctr  0.70710678 -0.70710678 hatchList)
+      (fz:collect-side-ids ctr -0.70710678 -0.70710678 hatchList)
+    )
+  )
+  (if (or (fz:marker-timeout-p) (null ids))
+    nil
+    (progn
+      (setq freq (fz:freq-build ids))
+      (setq top (fz:freq-top-ids freq 1))
+      (if top (car top) nil)
+    )
+  )
+)
+
+;; ============================================================
+;; ОБРАБОТКА МАРКЕРОВ
+;; ============================================================
+
+(setq *fz_tmp_hatchlist* nil)
+(setq *fz_tmp_doorsCnt* 0)
+(setq *fz_tmp_exitsCnt* 0)
+(setq *fz_tmp_noexitCnt* 0)
+(setq *fz_tmp_edgesCnt* 0)
+(setq *fz_tmp_nohit* 0)
+(setq *fz_tmp_onehit* 0)
+(setq *fz_tmp_multihit* 0)
+(setq *fz_tmp_skipNoCenter* 0)
+(setq *fz_tmp_timeoutCnt* 0)
+(setq *fz_tmp_markerIndex* 0)
+(setq *fz_tmp_markerName* nil)
+(setq *fz_tmp_markerPt* nil)
+
+(defun fz:register-marker-timeout ()
+  (setq *fz_tmp_timeoutCnt* (1+ *fz_tmp_timeoutCnt*))
+  (princ
+    (strcat
+      "\nПРЕДУПРЕЖДЕНИЕ: пропущен проблемный маркер ["
+      (itoa *fz_tmp_markerIndex*)
+      "] блок="
+      (if *fz_tmp_markerName* *fz_tmp_markerName* "nil")
+      " точка="
+      (fz:pt->str *fz_tmp_markerPt*)
+      " (превышен лимит времени на обработку)"
+    )
+  )
+)
+
+(defun fz:process-marker-entity (en / bname ctr ids uniqIds n freq topIds a b exitId pair status)
+  (fz:marker-begin)
+
+  (setq bname (fz:ent-blockname en))
+  (setq ctr   (fz:ent-inspt en))
+
+  (if (null ctr)
+    (setq *fz_tmp_skipNoCenter* (1+ *fz_tmp_skipNoCenter*))
+    (cond
+      ((fz:is-noexit-block-p bname)
+       (setq *fz_tmp_noexitCnt* (1+ *fz_tmp_noexitCnt*))
+      )
+
+      ((fz:is-exit-block-p bname)
+       (setq exitId nil)
+       (setq status nil)
+
+       ;; Сначала лёгкий боковой пробинг
+       (setq exitId (fz:choose-exit-zone-id-by-sides ctr *fz_tmp_hatchlist*))
+
+       ;; Fallback на прежнюю лучевую/кольцевую логику
+       (if (and (null exitId) (not (fz:marker-timeout-p)))
+         (progn
+           (setq ids (fz:marker-hit-ids ctr *fz_tmp_hatchlist*))
+           (setq ids (fz:uniq ids))
+           (setq n (length ids))
+
+           (cond
+             ((= n 0)
+              (setq status 'nohit)
+             )
+             (T
+              (setq freq (fz:freq-build ids))
+              (setq topIds (fz:freq-top-ids freq 3))
+              (setq exitId (fz:prefer-exit-zone-id *fz_tmp_hatchlist* topIds))
+             )
+           )
+         )
+       )
+
+       (cond
+         ((fz:marker-timeout-p)
+          (fz:register-marker-timeout)
+         )
+         (exitId
+          (setq *fz_tmp_hatchlist* (fz:hatch-set-exit-one *fz_tmp_hatchlist* exitId))
+          (setq *fz_tmp_exitsCnt* (1+ *fz_tmp_exitsCnt*))
+          (setq *fz_tmp_onehit* (1+ *fz_tmp_onehit*))
+         )
+         (T
+          (setq *fz_tmp_nohit* (1+ *fz_tmp_nohit*))
+         )
+       )
+      )
+
+      ((fz:is-door-block-p bname)
+       (setq pair nil)
+       (setq a nil)
+       (setq b nil)
+       (setq status nil)
+
+       ;; Сначала лёгкий поиск пары зон по сторонам двери
+       (setq pair (fz:choose-door-pair-by-sides ctr *fz_tmp_hatchlist*))
+
+       (if (and (not (fz:marker-timeout-p)) pair (= (length pair) 2))
+         (progn
+           (setq a (nth 0 pair))
+           (setq b (nth 1 pair))
+         )
+         (if (not (fz:marker-timeout-p))
+           (progn
+             ;; Fallback: старая рабочая логика top2 по частоте попаданий
+             (setq ids (fz:marker-hit-ids ctr *fz_tmp_hatchlist*))
+             (setq uniqIds (fz:uniq ids))
+             (setq n (length uniqIds))
+
+             (cond
+               ((= n 0)
+                (setq status 'nohit)
+               )
+               ((= n 1)
+                (setq status 'onehit)
+               )
+               (T
+                ;; Рабочая логика: берём top2 по частоте попаданий
+                (setq freq   (fz:freq-build ids))
+                (setq topIds (fz:freq-top-ids freq 2))
+                (if (>= (length topIds) 2)
+                  (progn
+                    (setq a (nth 0 topIds))
+                    (setq b (nth 1 topIds))
+                  )
+                  (setq status 'onehit)
+                )
+               )
+             )
+           )
+         )
+       )
+
+       (cond
+         ((fz:marker-timeout-p)
+          (fz:register-marker-timeout)
+         )
+         ((and a b (/= a b))
+          (setq *fz_tmp_hatchlist* (fz:hatch-add-edge *fz_tmp_hatchlist* a b))
+          (setq *fz_tmp_edgesCnt* (1+ *fz_tmp_edgesCnt*))
+          (setq *fz_tmp_doorsCnt* (1+ *fz_tmp_doorsCnt*))
+          (setq *fz_tmp_multihit* (1+ *fz_tmp_multihit*))
+         )
+         ((= status 'nohit)
+          (setq *fz_tmp_nohit* (1+ *fz_tmp_nohit*))
+         )
+         (T
+          (setq *fz_tmp_onehit* (1+ *fz_tmp_onehit*))
+         )
+       )
+      )
+
+      (T nil)
+    )
+  )
+  T
+)
+
+(defun fz:collect-doors-and-exits (hatchList / ss i en ed nm newList totalCnt errCnt typeLogN r pt)
+  (setq newList hatchList)
+
+  (setq *fz_tmp_hatchlist* newList)
+  (setq *fz_tmp_doorsCnt* 0)
+  (setq *fz_tmp_exitsCnt* 0)
+  (setq *fz_tmp_noexitCnt* 0)
+  (setq *fz_tmp_edgesCnt* 0)
+  (setq *fz_tmp_nohit* 0)
+  (setq *fz_tmp_onehit* 0)
+  (setq *fz_tmp_multihit* 0)
+  (setq *fz_tmp_skipNoCenter* 0)
+  (setq *fz_tmp_timeoutCnt* 0)
+
+  (setq totalCnt 0)
+  (setq errCnt 0)
+  (setq typeLogN 0)
+
+  ;; DOOR (оранжевые) ищем только в слое "экспертиза выходы"
+  (setq ss (ssget "X" (list (cons 0 "INSERT") (cons 8 *fz_markers_layer_doors*))))
+  (if ss
+    (progn
+      (setq i 0)
+      (while (< i (sslength ss))
+        (setq en (ssname ss i))
+        (setq ed (entget en))
+        (setq nm (cdr (assoc 2 ed)))
+        (setq pt (fz:ent-inspt en))
+
+        (if (fz:is-door-block-p nm)
+          (progn
+            (setq totalCnt (1+ totalCnt))
+            (setq *fz_tmp_markerIndex* totalCnt)
+            (setq *fz_tmp_markerName* nm)
+            (setq *fz_tmp_markerPt* pt)
+
+            (if (< typeLogN 10)
+              (progn
+                (princ
+                  (strcat
+                    "\nМАРКЕР[" (itoa (1+ typeLogN)) "]: INSERT блок="
+                    (if nm nm "nil")
+                    " точка="
+                    (fz:pt->str pt)
+                  )
+                )
+                (setq typeLogN (1+ typeLogN))
+              )
+            )
+
+            (setq r (vl-catch-all-apply 'fz:process-marker-entity (list en)))
+            (if (vl-catch-all-error-p r)
+              (progn
+                (setq errCnt (1+ errCnt))
+                (if (<= errCnt 10)
+                  (princ (strcat "\nОШИБКА[" (itoa errCnt) "] " (vl-catch-all-error-message r))))
+              )
+            )
+          )
+        )
+
+        (setq i (1+ i))
+      )
+    )
+  )
+
+  ;; EXIT / NO_EXIT (жёлтые / красные) ищем только в слое "экспертиза выходы наружу"
+  (setq ss (ssget "X" (list (cons 0 "INSERT") (cons 8 *fz_markers_layer_exits*))))
+  (if ss
+    (progn
+      (setq i 0)
+      (while (< i (sslength ss))
+        (setq en (ssname ss i))
+        (setq ed (entget en))
+        (setq nm (cdr (assoc 2 ed)))
+        (setq pt (fz:ent-inspt en))
+
+        (if (or (fz:is-exit-block-p nm) (fz:is-noexit-block-p nm))
+          (progn
+            (setq totalCnt (1+ totalCnt))
+            (setq *fz_tmp_markerIndex* totalCnt)
+            (setq *fz_tmp_markerName* nm)
+            (setq *fz_tmp_markerPt* pt)
+
+            (if (< typeLogN 10)
+              (progn
+                (princ
+                  (strcat
+                    "\nМАРКЕР[" (itoa (1+ typeLogN)) "]: INSERT блок="
+                    (if nm nm "nil")
+                    " точка="
+                    (fz:pt->str pt)
+                  )
+                )
+                (setq typeLogN (1+ typeLogN))
+              )
+            )
+
+            (setq r (vl-catch-all-apply 'fz:process-marker-entity (list en)))
+            (if (vl-catch-all-error-p r)
+              (progn
+                (setq errCnt (1+ errCnt))
+                (if (<= errCnt 10)
+                  (princ (strcat "\nОШИБКА[" (itoa errCnt) "] " (vl-catch-all-error-message r))))
+              )
+            )
+          )
+        )
+
+        (setq i (1+ i))
+      )
+    )
+  )
+
+  (setq newList *fz_tmp_hatchlist*)
+
+  (princ (strcat "\nВсего INSERT маркеров (DOOR + EXIT/NO_EXIT): " (itoa totalCnt)))
+  (princ (strcat "\nПропущено маркеров без точки вставки: " (itoa *fz_tmp_skipNoCenter*)))
+  (princ (strcat "\nПроблемных маркеров по лимиту времени: " (itoa *fz_tmp_timeoutCnt*)))
+  (princ (strcat "\nDOOR обработано (дверей): " (itoa *fz_tmp_doorsCnt*)))
+  (princ (strcat "\nEXIT обработано (выходов): " (itoa *fz_tmp_exitsCnt*)))
+  (princ (strcat "\nNO_EXIT игнорировано: " (itoa *fz_tmp_noexitCnt*)))
+  (princ (strcat "\nРёбер (связей) добавлено: " (itoa *fz_tmp_edgesCnt*)))
+  (princ (strcat "\nОбъектов без попаданий лучами: " (itoa *fz_tmp_nohit*)))
+  (princ (strcat "\nОбъектов с 1 зоной (сомнительное): " (itoa *fz_tmp_onehit*)))
+  (princ (strcat "\nОбъектов с 2+ зонами: " (itoa *fz_tmp_multihit*)))
+  (princ (strcat "\nОШИБОК обработки объектов: " (itoa errCnt)))
+
+  newList
+)
+
+;; ============================================================
+;; ПРОВЕРКА ШАБЛОНОВ ч.3 ст.89
+;; ============================================================
+
+(defun fz:normalize-types-for-check (seqTypes / out prev x)
+  ;; T убираем (прозрачный)
+  ;; подряд C,C -> C
+  ;; V НЕ схлопываем (вестибюли считаются отдельно)
+  ;; R НЕ схлопываем
+  (setq out '())
+  (setq prev nil)
+  (foreach x seqTypes
+    (if (/= x "T")
+      (progn
+        (cond
+          ((null prev)
+           (setq out (cons x out))
+           (setq prev x))
+          ((and (= x prev) (= x "C"))
+           nil)
+          (T
+           (setq out (cons x out))
+           (setq prev x))
+        )
+      )
+    )
+  )
+  (reverse out)
+)
+
+(defun fz:types-match (types pattern / ok)
+  (setq ok T)
+  (if (/= (length types) (length pattern)) (setq ok nil))
+  (if ok
+    (while (and types pattern ok)
+      (if (/= (car types) (car pattern)) (setq ok nil))
+      (setq types (cdr types))
+      (setq pattern (cdr pattern))
+    )
+  )
+  ok
+)
+
+(defun fz:prefix-match (seq pattern / ok)
+  (setq ok T)
+  (if (> (length seq) (length pattern))
+    (setq ok nil)
+  )
+  (if ok
+    (while (and seq pattern ok)
+      (if (/= (car seq) (car pattern))
+        (setq ok nil)
+      )
+      (setq seq (cdr seq))
+      (setq pattern (cdr pattern))
+    )
+  )
+  ok
+)
+
+(defun fz:allowed-prefix-p (seqTypes / pats ok p)
+  ;; Допустимые префиксы путей ДО выхода E.
+  ;; Это резко ограничивает бесполезный перебор состояний.
+  (setq pats
+    '(
+      ("R")
+      ("R" "C")
+      ("R" "V")
+      ("R" "C" "V")
+      ("R" "V" "C")
+      ("R" "R")
+      ("R" "R" "C")
+      ("R" "R" "V")
+      ("R" "R" "C" "V")
+     )
+  )
+  (setq ok nil)
+  (foreach p pats
+    (if (fz:prefix-match seqTypes p)
+      (setq ok T)
+    )
+  )
+  ok
+)
+
+(defun fz:has-triple-r (seqTypes / a b c hit)
+  (setq hit nil)
+  (while (>= (length seqTypes) 3)
+    (setq a (nth 0 seqTypes))
+    (setq b (nth 1 seqTypes))
+    (setq c (nth 2 seqTypes))
+    (if (and (= a "R") (= b "R") (= c "R")) (setq hit T))
+    (setq seqTypes (cdr seqTypes))
+  )
+  hit
+)
+
+(defun fz:has-forbidden-c-r (seqTypes / a b hit)
+  ;; запрещено C->R и V->R внутри пути
+  (setq hit nil)
+  (while (>= (length seqTypes) 2)
+    (setq a (nth 0 seqTypes))
+    (setq b (nth 1 seqTypes))
+    (if (and (or (= a "C") (= a "V")) (= b "R"))
+      (setq hit T))
+    (setq seqTypes (cdr seqTypes))
+  )
+  hit
+)
+
+(defun fz:allowed-pattern-p (typesWithE / checkTypes ok)
+  (setq checkTypes (fz:normalize-types-for-check typesWithE))
+  (setq ok nil)
+
+  ;; Базовые допустимые
+  (if (fz:types-match checkTypes '("R" "E"))             (setq ok T))
+  (if (fz:types-match checkTypes '("R" "C" "E"))         (setq ok T))
+  (if (fz:types-match checkTypes '("R" "V" "E"))         (setq ok T))
+  (if (fz:types-match checkTypes '("R" "C" "V" "E"))     (setq ok T))
+  (if (fz:types-match checkTypes '("R" "V" "C" "E"))     (setq ok T))
+
+  ;; С одним соседним помещением
+  (if (fz:types-match checkTypes '("R" "R" "E"))         (setq ok T))
+  (if (fz:types-match checkTypes '("R" "R" "C" "E"))     (setq ok T))
+  (if (fz:types-match checkTypes '("R" "R" "V" "E"))     (setq ok T))
+  (if (fz:types-match checkTypes '("R" "R" "C" "V" "E")) (setq ok T))
+
+  ;; Явные запреты
+  (if (fz:types-match checkTypes '("R" "C" "V" "C" "E")) (setq ok nil))
+  (if (and ok (fz:has-triple-r checkTypes))              (setq ok nil))
+  (if (and ok (fz:has-forbidden-c-r checkTypes))         (setq ok nil))
+
+  ok
+)
+
+(defun fz:state-key (hid seqTypes / s)
+  (setq s (itoa hid))
+  (foreach x seqTypes
+    (setq s (strcat s "|" x)))
+  s
+)
+
+(defun fz:last-nonT (seqTypes / rev x)
+  (setq rev (reverse seqTypes))
+  (setq x nil)
+  (while (and rev (null x))
+    (if (/= (car rev) "T") (setq x (car rev)))
+    (setq rev (cdr rev))
+  )
+  x
+)
+
+(defun fz:prev-nonT (seqTypes / rev first second)
+  (setq rev (reverse seqTypes))
+  (setq first nil)
+  (setq second nil)
+  (while rev
+    (if (/= (car rev) "T")
+      (progn
+        (if (null first)
+          (setq first (car rev))
+          (if (null second) (setq second (car rev))))))
+    (setq rev (cdr rev))
+  )
+  second
+)
+
+(defun fz:next-would-make-triple-r (seqTypes nextType / a b)
+  (if (= nextType "T")
+    nil
+    (progn
+      (setq a (fz:last-nonT seqTypes))
+      (setq b (fz:prev-nonT seqTypes))
+      (if (and a b (= a "R") (= b "R") (= nextType "R")) T nil)))
+)
+
+(defun fz:find-path-with-reason (hatchList startId / q visited cur hid pathIds seqTypes curItem adj nId nItem nType newTypes newPathIds key hasExit candidate firstBadPath firstBadTypes foundOkPath foundOkTypes stateCount limitHit)
+  ;; Возврат:
+  ;; ("OK" pathIds typesWithE)
+  ;; ("BAD_TEMPLATE" pathIds typesWithE)
+  ;; ("NO_PATH" nil nil)
+  ;; ("LIMIT" nil nil)
+  (setq q '())
+  (setq visited '())
+  (setq firstBadPath nil)
+  (setq firstBadTypes nil)
+  (setq foundOkPath nil)
+  (setq foundOkTypes nil)
+  (setq stateCount 0)
+  (setq limitHit nil)
+
+  (fz:room-begin)
+
+  (setq curItem (fz:hatch-get hatchList startId))
+  (if (null curItem)
+    (list "NO_PATH" nil nil)
+    (progn
+      ;; seqTypes храним уже в нормализованном виде, чтобы не раздувать граф состояний
+      (setq seqTypes (fz:normalize-types-for-check (list (nth 5 curItem))))
+      (if (fz:allowed-prefix-p seqTypes)
+        (progn
+          (setq q (list (list startId (list startId) seqTypes)))
+          (setq visited (cons (fz:state-key startId seqTypes) visited))
+          (setq stateCount 1)
+        )
+      )
+
+      (while (and q (null foundOkPath) (not (fz:room-timeout-p)) (not limitHit))
+        (setq cur (car q))
+        (setq q (cdr q))
+
+        (setq hid      (nth 0 cur))
+        (setq pathIds  (nth 1 cur))
+        (setq seqTypes (nth 2 cur))
+
+        (setq curItem (fz:hatch-get hatchList hid))
+        (setq hasExit (nth 6 curItem))
+
+        (if hasExit
+          (progn
+            (setq candidate (append seqTypes (list "E")))
+            (if (fz:allowed-pattern-p candidate)
+              (progn
+                (setq foundOkPath pathIds)
+                (setq foundOkTypes candidate))
+              (if (null firstBadPath)
+                (progn
+                  (setq firstBadPath pathIds)
+                  (setq firstBadTypes candidate)))
+            )
+          )
+        )
+
+        (if (and (null foundOkPath)
+                 (not (fz:room-timeout-p))
+                 (not limitHit)
+                 (fz:allowed-prefix-p seqTypes))
+          (progn
+            (setq adj (nth 7 curItem))
+            (foreach nId adj
+              (if (and (not (fz:room-timeout-p)) (not limitHit))
+                (progn
+                  (setq nItem (fz:hatch-get hatchList nId))
+                  (if nItem
+                    (progn
+                      (setq nType (nth 5 nItem))
+                      (if (fz:next-would-make-triple-r seqTypes nType)
+                        nil
+                        (progn
+                          (setq newTypes (fz:normalize-types-for-check (append seqTypes (list nType))))
+                          (setq newPathIds (append pathIds (list nId)))
+
+                          ;; Жёстко ограничиваем перебор только осмысленными шаблонами.
+                          (if (and (<= (length newTypes) 4)
+                                   (fz:allowed-prefix-p newTypes))
+                            (progn
+                              (setq key (fz:state-key nId newTypes))
+                              (if (not (member key visited))
+                                (progn
+                                  (setq visited (cons key visited))
+                                  (setq stateCount (1+ stateCount))
+                                  (if (> stateCount *fz_room_max_states*)
+                                    (setq limitHit T)
+                                    ;; используем стек (cons), чтобы не раздувать queue через append
+                                    (setq q (cons (list nId newPathIds newTypes) q))
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+
+      (cond
+        (foundOkPath (list "OK" foundOkPath foundOkTypes))
+        ((or limitHit (fz:room-timeout-p)) (list "LIMIT" nil nil))
+        (firstBadPath (list "BAD_TEMPLATE" firstBadPath firstBadTypes))
+        (T (list "NO_PATH" nil nil))
+      )
+    )
+  )
+)
+
+(defun fz:join-with (sep lst / out first)
+  (setq out '())
+  (setq first T)
+  (foreach s lst
+    (if first
+      (progn (setq out (cons s out)) (setq first nil))
+      (setq out (cons (strcat sep s) out)))
+  )
+  (reverse out)
+)
+
+(defun fz:path-to-string (hatchList pathIds / names hid item tp nm)
+  (setq names '())
+  (foreach hid pathIds
+    (setq item (fz:hatch-get hatchList hid))
+    (if item
+      (progn
+        (setq tp (nth 5 item))
+        (setq nm (fz:type->name tp))
+        (setq names (cons nm names)))))
+  (setq names (reverse names))
+  (strcat (apply 'strcat (fz:join-with " - " names)) " - наружу/на ЛК")
+)
+
+;; ============================================================
+;; СБОР ИТОГОВЫХ СТРОК
+;; row = (roomNo roomName path conclusion mark)
+;; ============================================================
+
+(defun fz:collect-report-rows (/ hatchList hatchGraph ss i en roomNo pt hatchItem roomName tp hid res mode pathIds pathStr concl mark out roomLogN)
+  (setq hatchList (fz:collect-hatches-graph))
+  (princ (strcat "\nНайдено штриховок GRASS (R/C/V/T): " (itoa (length hatchList))))
+
+  (setq hatchGraph (fz:collect-doors-and-exits hatchList))
+
+  (setq *fz_bad_room_points* '())
+  (setq out '())
+  (setq roomLogN 0)
+  (setq ss (ssget "X" (list (cons 0 "TEXT,MTEXT") (cons 8 *fz_rooms_layer*))))
+  (if ss
+    (progn
+      (setq i 0)
+      (while (< i (sslength ss))
+        (setq en (ssname ss i))
+        (setq roomNo (fz:get-text-from-entity en))
+        (setq pt (fz:get-inspt en))
+
+        (if (and roomNo (> (strlen roomNo) 0))
+          (progn
+            (setq hatchItem (fz:hatch-by-point pt hatchGraph))
+            (if hatchItem
+              (progn
+                (setq roomName (nth 4 hatchItem))
+                (setq tp (nth 5 hatchItem))
+                (setq hid (nth 0 hatchItem)))
+              (progn
+                (setq roomName "не определено")
+                (setq tp "U")
+                (setq hid nil)))
+
+            (setq mark "")
+
+            (cond
+              ;; Проверяем только обычные помещения (R)
+              ((= tp "R")
+               (setq roomLogN (1+ roomLogN))
+               (princ (strcat "\nПОМЕЩЕНИЕ[" (itoa roomLogN) "]: №" roomNo))
+
+               (setq res (if hid (fz:find-path-with-reason hatchGraph hid) (list "NO_PATH" nil nil)))
+               (setq mode (car res))
+               (setq pathIds (cadr res))
+
+               (cond
+                 ((= mode "OK")
+                  (setq pathStr (fz:path-to-string hatchGraph pathIds))
+                  (setq concl "соответствует ст.89")
+                  (setq mark ""))
+
+                 ((= mode "BAD_TEMPLATE")
+                  (setq pathStr (strcat (fz:path-to-string hatchGraph pathIds) " [путь найден, но не соответствует шаблонам]"))
+                  (setq concl "не соответствует ст.89")
+                  (setq mark "-")
+                  (setq *fz_bad_room_points* (cons pt *fz_bad_room_points*)))
+
+                 ((= mode "LIMIT")
+                  (setq pathStr "поиск пути прерван (лимит расчёта)")
+                  (setq concl "не проверялось")
+                  (setq mark "")
+                  (princ (strcat "\nПРЕДУПРЕЖДЕНИЕ: помещение №" roomNo " пропущено из-за лимита расчёта пути"))
+                 )
+
+                 (T
+                  (setq pathStr "путь до выхода не найден")
+                  (setq concl "не соответствует ст.89")
+                  (setq mark "-")
+                  (setq *fz_bad_room_points* (cons pt *fz_bad_room_points*)))) )
+
+              ;; Не проверяемые типы
+              ((or (= tp "C") (= tp "V") (= tp "T"))
+               (setq pathStr roomName)
+               (setq concl "не проверялось")
+               (setq mark ""))
+
+              (T
+               (setq pathStr "тип помещения не определён")
+               (setq concl "не проверялось")
+               (setq mark "")))
+
+            (setq out (cons (list roomNo roomName pathStr concl mark) out))
+          )
+        )
+
+        (setq i (1+ i))
+      )
+    )
+  )
+
+  (setq *fz_bad_room_points* (fz:uniq (reverse *fz_bad_room_points*)))
+  (vl-sort (reverse out) 'fz:row-less-p)
+)
+
+;; ============================================================
+;; Запись CSV в Unicode (UTF-16LE с BOM) через FileSystemObject
+;; ============================================================
+
+(defun fz:write-csv-5col (rows fullpath / fso file line)
+  (if (findfile fullpath) (vl-file-delete fullpath))
+
+  (setq fso (vl-catch-all-apply 'vlax-create-object (list "Scripting.FileSystemObject")))
+  (if (vl-catch-all-error-p fso)
+    (progn
+      (princ "\nОШИБКА: не удалось создать Scripting.FileSystemObject.")
+      nil
+    )
+    (progn
+      ;; CreateTextFile(filename, overwrite, unicode)
+      ;; unicode = T -> UTF-16LE
+      (setq file (vl-catch-all-apply 'vlax-invoke-method (list fso 'CreateTextFile fullpath :vlax-true :vlax-true)))
+      (if (vl-catch-all-error-p file)
+        (progn
+          (princ "\nОШИБКА: CreateTextFile не смог открыть файл для записи.")
+          (vlax-release-object fso)
+          nil
+        )
+        (progn
+          ;; Заголовки
+          (setq line
+            (strcat
+              (fz:csv-escape "Номера помещений") ","
+              (fz:csv-escape "Наименование помещений") ","
+              (fz:csv-escape "Путь эвакуации") ","
+              (fz:csv-escape "Заключение") ","
+              (fz:csv-escape "Отметка")
+            )
+          )
+          (vlax-invoke-method file 'WriteLine line)
+
+          ;; Данные
+          (foreach row rows
+            (setq line
+              (strcat
+                (fz:csv-escape (nth 0 row)) ","
+                (fz:csv-escape (nth 1 row)) ","
+                (fz:csv-escape (nth 2 row)) ","
+                (fz:csv-escape (nth 3 row)) ","
+                (fz:csv-escape (nth 4 row))
+              )
+            )
+            (vlax-invoke-method file 'WriteLine line)
+          )
+
+          (vlax-invoke-method file 'Close)
+          (vlax-release-object file)
+          (vlax-release-object fso)
+          T
+        )
+      )
+    )
+  )
+)
+
+;; ============================================================
+;; КОМАНДА
+;; ============================================================
+
+(defun c:START_ST89 ( / rows folder path ok created tempPath ok2 created2)
+  (princ "\n--- Проверка ч.3 ст.89: сбор штриховок/дверей/выходов ---")
+  (setq rows (fz:collect-report-rows))
+
+  (princ (strcat "\nСлой номеров: " *fz_rooms_layer*))
+  (princ (strcat "\nСлои штриховок (GRASS):"))
+  (princ (strcat "\n  R (помещения): " *fz_hatch_layer_rooms*))
+  (princ (strcat "\n  C/V/T: " *fz_hatch_layer_passages*))
+  (princ (strcat "\n  (совместимость) старый: " *fz_hatch_layer_legacy*))
+  (princ (strcat "\nСлои маркеров:"))
+  (princ (strcat "\n  DOOR: " *fz_markers_layer_doors*))
+  (princ (strcat "\n  EXIT / NO_EXIT: " *fz_markers_layer_exits*))
+  (princ (strcat "\nНайдено строк: " (itoa (length rows))))
+  (princ (strcat "\nНесоответствующих помещений: " (itoa (length *fz_bad_room_points*))))
+
+  (if (or (null rows) (= (length rows) 0))
+    (progn
+      (princ "\nНечего экспортировать (номера не найдены).")
+      (princ)
+    )
+    (progn
+      ;; Построение лучей к помещениям, не соответствующим ст.89
+      (fz:draw-bad-room-rays *fz_bad_room_points*)
+
+      (setq folder (fz:get-save-folder))
+      (setq path (strcat folder "проверка ст.89.csv"))
+
+      (princ (strcat "\nПробую сохранить: " path))
+      (setq ok (fz:write-csv-5col rows path))
+      (setq created (findfile path))
+
+      (cond
+        ((and ok created)
+          (princ (strcat "\nГОТОВО. Файл реально создан: " created))
+        )
+        (T
+          (princ "\nНе удалось подтвердить создание файла по этому пути.")
+          (princ "\nПробую сохранить во временную папку (TEMP)...")
+
+          (setq tempPath (fz:temp-csv-path))
+          (princ (strcat "\nTEMP путь: " tempPath))
+
+          (setq ok2 (fz:write-csv-5col rows tempPath))
+          (setq created2 (findfile tempPath))
+
+          (if (and ok2 created2)
+            (princ (strcat "\nГОТОВО в TEMP. Файл реально создан: " created2))
+            (princ "\nОШИБКА: файл не создаётся даже в TEMP (права/политики/диск).")
+          )
+        )
+      )
+      (princ)
+    )
+  )
+)
+
+(princ "\nЗагружено. Команда: START_ST89")
+(princ)
